@@ -22,6 +22,11 @@
   .btn.danger { background:#fbe3e3; color:#a1161a; }
   .btn.small { padding:4px 9px; font-size:13px; border-radius:6px; }
   .status { font-size:13px; opacity:.85; }
+  .btn[hidden] { display:none !important; }
+  .btn.update { background:#f59e0b; color:#231500; font-weight:700; animation:updPulse 1.6s ease-in-out infinite; }
+  .btn.update:disabled { animation:none; opacity:.8; cursor:wait; }
+  @keyframes updPulse { 0%,100% { box-shadow:0 0 0 0 #f59e0b99; } 50% { box-shadow:0 0 0 7px #f59e0b00; } }
+  @media print { .btn.update { display:none !important; } }
   .btn.folder { background:#24495a; color:#fff; font-weight:500; }
   .banner { display:flex; gap:12px; align-items:center; justify-content:center; flex-wrap:wrap; padding:12px 16px;
             background:#e3f5e8; color:#14532d; border-bottom:1px solid #a7dcb6; font-size:15px; }
@@ -171,6 +176,7 @@
   <button class="btn" id="btnList">📂 العروض المحفوظة</button>
   <button class="btn print" id="btnPrint">🖨️ طباعة / PDF</button>
   <button class="btn folder" id="btnFolder" title="يفتح مجلد العروض المحفوظة">📁 فتح مجلد العروض</button>
+  <button class="btn update" id="btnUpdate" hidden title="في نسخة جديدة من البرنامج">⬇️ تحديث جديد متوفر</button>
   <span class="status" id="status"></span>
 </div>
 <div class="banner" id="banner" hidden></div>
@@ -528,16 +534,52 @@ function render(rebuildEditor) {
   localStorage.setItem(KEY_DRAFT, JSON.stringify(Q));
   dirty = true; status('');
 }
+/* ---------- updates: a button shows up when a new version is online ---------- */
+const KEY_JUST_UPDATED = 'expand_just_updated';
 async function checkVersion() {
   try {
     const v = await (await fetch('/api/version', { cache: 'no-store' })).json();
     document.querySelector('.toolbar .brand').title = 'نسخة البرنامج ' + v.version;
-    if (v.updated) {
-      showBanner('✨ تحدّث البرنامج لحاله لآخر نسخة (رقم ' + v.version + '). عروضك المحفوظة زي ما هي.');
+    const just = localStorage.getItem(KEY_JUST_UPDATED);
+    if (just || v.updated) {
+      localStorage.removeItem(KEY_JUST_UPDATED);
+      showBanner('✨ تمّ التحديث للنسخة رقم ' + v.version + '. عروضك المحفوظة زي ما هي.');
       setTimeout(() => showBanner(''), 9000);
     }
   } catch { }
+  checkUpdate();
 }
+let LATEST = 0;
+async function checkUpdate() {
+  try {
+    const u = await (await fetch('/api/update-check', { cache: 'no-store' })).json();
+    const b = $('btnUpdate');
+    if (u.available) { LATEST = u.latest; b.hidden = false; b.disabled = false; b.textContent = '⬇️ تحديث جديد متوفر'; }
+    else b.hidden = true;
+  } catch { }
+}
+setInterval(checkUpdate, 10 * 60 * 1000);            // كل 10 دقائق
+window.addEventListener('online', () => setTimeout(checkUpdate, 3000));   // أول ما يرجع النت
+$('btnUpdate').onclick = async () => {
+  if (!confirm('في نسخة جديدة من البرنامج. بدك تحدّث هلأ؟\nالعرض اللي شغّال عليه وعروضك المحفوظة ما رح يروحوا.')) return;
+  const b = $('btnUpdate'); b.disabled = true; b.textContent = '⏳ عم بحدّث...';
+  localStorage.setItem(KEY_DRAFT, JSON.stringify(Q));
+  try {
+    const r = await api('/api/update-apply', {});
+    const res = await r.json();
+    localStorage.setItem(KEY_JUST_UPDATED, '1');
+    if (res.restart) {                               // البرنامج نفسه تحدّث: استنى لحد ما يرجع يشتغل
+      for (let k = 0; k < 40; k++) {
+        await new Promise(ok => setTimeout(ok, 500));
+        try { if ((await (await fetch('/api/ping', { cache: 'no-store' })).text()) === 'expand-ok' && k > 1) break; } catch { }
+      }
+    }
+    location.reload();
+  } catch (e) {
+    b.disabled = false; b.textContent = '⬇️ تحديث جديد متوفر';
+    alert('ما زبط التحديث، تأكد من النت وجرّب كمان مرة.\n' + (e.message || ''));
+  }
+};
 function status(msg) { $('status').textContent = msg; }
 
 /* ---------- save / open / delete ---------- */

@@ -39,30 +39,33 @@ function Update-Shortcuts {
 }
 Update-Shortcuts
 
-# ---- التحديث التلقائي: بيفحص GitHub كل ما ينفتح البرنامج ----
+# ---- التحديثات: البرنامج بيفحص GitHub، والعميل بيكبس زر "تحديث" جوّا البرنامج ----
 $UpdateUrl = 'https://raw.githubusercontent.com/Qasrawii986/expand-quotation/main'
 if ($env:EXPAND_UPDATE_URL) { $UpdateUrl = $env:EXPAND_UPDATE_URL }   # للتجربة بس
 $VerFile   = Join-Path $AppDir 'version.txt'
+$RestartAfter = $false
 function Get-LocalVersion { try { return [int]([System.IO.File]::ReadAllText($VerFile).Trim()) } catch { return 0 } }
-function Try-Update {
-    # برجّع: 0 = ما في تحديث، 1 = تحدّث، 2 = تحدّث وتغيّر server.ps1 (لازم إعادة تشغيل)
-    if ($NoUpdate) { return 0 }
+function Get-Manifest {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $t = [DateTime]::UtcNow.Ticks
+    return (Invoke-WebRequest "$UpdateUrl/version.json?t=$t" -UseBasicParsing -TimeoutSec 8).Content | ConvertFrom-Json
+}
+function Apply-Update {
+    # بنزّل كل الملفات لمجلد مؤقت، بتأكد إنها سليمة، وبعدين بس بستبدلها. برجّع $true إذا server.ps1 تغيّر
+    $man = Get-Manifest
+    if ([int]$man.version -le (Get-LocalVersion)) { return $false }
+    $t   = [DateTime]::UtcNow.Ticks
+    $tmp = Join-Path $env:TEMP ('expand-update-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $t   = [DateTime]::UtcNow.Ticks
-        $man = (Invoke-WebRequest "$UpdateUrl/version.json?t=$t" -UseBasicParsing -TimeoutSec 6).Content | ConvertFrom-Json
-        if ([int]$man.version -le (Get-LocalVersion)) { return 0 }
-        $tmp = Join-Path $env:TEMP ('expand-update-' + [guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $tmp | Out-Null
-        $restart = $false
         foreach ($f in $man.files) {
             $name = [string]$f.name
             if ($name -notmatch '^[A-Za-z0-9_.\-]+$') { throw "bad file name" }      # أسماء ملفات بسيطة بس، بدون مسارات
             $out = Join-Path $tmp $name
-            Invoke-WebRequest "$UpdateUrl/$name`?t=$t" -UseBasicParsing -TimeoutSec 30 -OutFile $out
-            $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLower()
-            if ($hash -ne ([string]$f.sha256).ToLower()) { throw "hash mismatch: $name" }   # الملف لازم يوصل كامل وسليم
+            Invoke-WebRequest "$UpdateUrl/$name`?t=$t" -UseBasicParsing -TimeoutSec 60 -OutFile $out
+            if ((Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLower() -ne ([string]$f.sha256).ToLower()) { throw "الملف ما وصل كامل: $name" }
         }
+        $restart = $false
         foreach ($f in $man.files) {
             $dst = Join-Path $AppDir ([string]$f.name)
             if ($f.name -eq 'server.ps1' -and (Test-Path -LiteralPath $dst) -and
@@ -70,9 +73,8 @@ function Try-Update {
             Copy-Item -LiteralPath (Join-Path $tmp ([string]$f.name)) -Destination $dst -Force
         }
         [System.IO.File]::WriteAllText($VerFile, [string][int]$man.version)
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-        if ($restart) { return 2 } else { return 1 }
-    } catch { return 0 }      # بلا نت أو أي مشكلة: البرنامج بيشتغل عادي بالنسخة الموجودة
+        return $restart
+    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # ---- إذا البرنامج شغّال من قبل، افتح نافذة جديدة بس ----
@@ -87,22 +89,6 @@ foreach ($p in $Port..($Port + 30)) {
     try { $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $p); $l.Start(); $listener = $l; $Port = $p; break } catch { }
 }
 if (-not $listener) { exit 1 }
-
-# ---- جرّب التحديث قبل ما تفتح النافذة ----
-if (-not $JustUpdated) {
-    $u = Try-Update
-    if ($u -eq 2) {
-        # server.ps1 نفسه تغيّر: شغّل النسخة الجديدة وسكّر هاي
-        $listener.Stop()
-        $ps  = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $AppDir 'server.ps1') + '" -JustUpdated ' + (Get-LocalVersion) + ' -Port ' + $Port
-        if ($NoBrowser) { $arg += ' -NoBrowser' }
-        if ($NoShortcut) { $arg += ' -NoShortcut' }
-        Start-Process -FilePath $ps -ArgumentList $arg -WindowStyle Hidden
-        exit
-    }
-    if ($u -eq 1) { $JustUpdated = Get-LocalVersion }
-}
 
 # ---------------------------------------------------------------------
 function Send($stream, [string]$code, [string]$type, [byte[]]$bytes) {
@@ -163,6 +149,17 @@ function Handle($client) {
         'GET /' {
             Send $stream '200 OK' 'text/html; charset=utf-8' ([System.IO.File]::ReadAllBytes((Join-Path $AppDir 'EXPAND_Quotation.html'))); break }
         'GET /api/ping' { SendText $stream '200 OK' 'expand-ok'; break }
+        'GET /api/update-check' {
+            $cur = Get-LocalVersion
+            try { $m = Get-Manifest; $latest = [int]$m.version
+                  SendText $stream '200 OK' ('{"online":true,"current":' + $cur + ',"latest":' + $latest + ',"available":' + $(if ($latest -gt $cur) { 'true' } else { 'false' }) + '}') 'application/json; charset=utf-8' }
+            catch { SendText $stream '200 OK' ('{"online":false,"current":' + $cur + ',"available":false}') 'application/json; charset=utf-8' }
+            break }
+        'POST /api/update-apply' {
+            $restart = Apply-Update
+            SendText $stream '200 OK' ('{"ok":true,"version":' + (Get-LocalVersion) + ',"restart":' + $(if ($restart) { 'true' } else { 'false' }) + '}') 'application/json; charset=utf-8'
+            if ($restart) { $script:RestartAfter = $true }
+            break }
         'GET /api/version' {
             SendText $stream '200 OK' ('{"version":' + (Get-LocalVersion) + ',"updated":' + $(if ($JustUpdated) { 'true' } else { 'false' }) + '}') 'application/json; charset=utf-8'
             $script:JustUpdated = 0; break }
@@ -206,5 +203,13 @@ try {
         $client = $listener.AcceptTcpClient()
         try { Handle $client } catch { } finally { $client.Close() }
         $last = Get-Date
+        if ($RestartAfter) {
+            # server.ps1 نفسه تحدّث: شغّل النسخة الجديدة على نفس المنفذ (النافذة بتضل مفتوحة وبتعمل تحديث للصفحة)
+            $listener.Stop()
+            $ps  = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $AppDir 'server.ps1') + '" -NoBrowser -Port ' + $Port
+            Start-Process -FilePath $ps -ArgumentList $arg -WindowStyle Hidden
+            exit
+        }
     }
 } finally { $listener.Stop() }
